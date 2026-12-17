@@ -44,12 +44,13 @@ jobs:
           cache-to: type=gha,mode=max
 
   # The fleet's stacks are Ansible-managed files on disk. This job joins the
-  # tailnet from a GitHub-hosted runner and asks the deploy gateway to pull and
-  # recreate the stack; the gateway validates the host and stacks, refuses a
-  # stack the host does not declare, and prints the image id afterwards.
+  # tailnet from a GitHub-hosted runner and asks the deploy seat to pull and
+  # recreate the stack, through the seat's deploy-hop forced command; the seat
+  # validates the host and stacks, refuses a stack the host does not declare,
+  # and prints the image id afterwards.
   #
-  # The gateway key and its pinned host key are repository secrets, installed
-  # for this run only. Nothing is preinstalled on a runner.
+  # The deploy-seat key and its pinned host key are repository secrets,
+  # installed for this run only. Nothing is preinstalled on a runner.
   deploy:
     name: Deploy oracle-mongo-backup
     needs: build
@@ -64,25 +65,26 @@ jobs:
           authkey: ${{ secrets.TS_AUTHKEY }}
           hostname: gh-oracle-mongo-backup-${{ github.run_id }}
 
-      - name: Install the gateway key and its pinned host key
+      - name: Install the deploy-seat key and its pinned host key
         env:
-          GATEWAY_KEY: ${{ secrets.DEPLOY_GATEWAY_SSH_KEY }}
-          GATEWAY_HOST_KEY: ${{ secrets.DEPLOY_GATEWAY_KNOWN_HOSTS }}
+          SEAT_KEY: ${{ secrets.DEPLOY_SEAT_SSH_KEY }}
+          SEAT_HOST_KEY: ${{ secrets.DEPLOY_SEAT_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
           install -d -m 0700 "$HOME/.ssh"
-          printf '%s\n' "$GATEWAY_KEY" > "$HOME/.ssh/gateway"
-          chmod 0600 "$HOME/.ssh/gateway"
-          printf '%s\n' "$GATEWAY_HOST_KEY" > "$HOME/.ssh/gateway_known_hosts"
-          chmod 0600 "$HOME/.ssh/gateway_known_hosts"
+          printf '%s\n' "$SEAT_KEY" > "$HOME/.ssh/seat"
+          chmod 0600 "$HOME/.ssh/seat"
+          printf '%s\n' "$SEAT_HOST_KEY" > "$HOME/.ssh/seat_known_hosts"
+          chmod 0600 "$HOME/.ssh/seat_known_hosts"
 
-      - name: Ask the deploy gateway to deploy
+      - name: Ask the deploy seat to deploy
         run: |
           set -euo pipefail
-          ssh -i "$HOME/.ssh/gateway" \
+          ssh -T -i "$HOME/.ssh/seat" \
             -o IdentitiesOnly=yes -o BatchMode=yes \
             -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$HOME/.ssh/gateway_known_hosts" \
+            -o UserKnownHostsFile="$HOME/.ssh/seat_known_hosts" \
             -o ConnectTimeout=30 \
-            deploy-hop@deploy-gateway.tail81cbd2.ts.net \
+            -p 32 \
+            deploy-hop@deploy-seat.tail81cbd2.ts.net \
             "deploy photos photos-oracle-mongo-backup"
