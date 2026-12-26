@@ -19,6 +19,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v7
 
@@ -33,7 +35,8 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # The same image build runs on every event; only a non-PR run pushes it.
-      - uses: docker/build-push-action@v7
+      - id: build
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: ${{ github.event_name != 'pull_request' }}
@@ -43,11 +46,17 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  # The fleet's stacks are Ansible-managed files on disk. This job joins the
-  # tailnet from a GitHub-hosted runner and asks the deploy seat to pull and
-  # recreate the stack, through the seat's deploy-hop forced command; the seat
-  # validates the host and stacks, refuses a stack the host does not declare,
-  # and prints the image id afterwards.
+  # The fleet's stacks are Ansible-managed files on disk. This job first pins
+  # the freshly pushed digest in infrastructure-as-code through a reviewed MR
+  # (GitLab project 89411107, using the IAC_TOKEN repository secret), waits for
+  # the MR pipeline, and merges it. It does not trigger an IaC pipeline or
+  # converge: the deploy playbook syncs the stack's plain compose file from
+  # updated main during the deploy below.
+  #
+  # Then it joins the tailnet from a GitHub-hosted runner and asks the deploy
+  # seat to pull and recreate the stack, through the seat's deploy-hop forced
+  # command; the seat validates the host and stacks, refuses a stack the host
+  # does not declare, and prints the image id afterwards.
   #
   # The deploy-seat key and its pinned host key are repository secrets,
   # installed for this run only. Nothing is preinstalled on a runner.
@@ -59,6 +68,245 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     steps:
+      - name: Pin the built digest in infrastructure-as-code
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+          IAC_TOKEN: ${{ secrets.IAC_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          API = "https://gitlab.com/api/v4/projects/89411107"
+          IMAGE = "ghcr.io/tekkifox/oracle-mongo-backup"
+          FILE_PATH = "ansible/files/stacks/photos/photos-oracle-mongo-backup/compose.yaml"
+          DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+          def fail(message):
+              print(f"ERROR: {message}", file=sys.stderr)
+              raise SystemExit(1)
+
+
+          digest = os.environ.get("DIGEST", "").strip()
+          if not DIGEST_RE.fullmatch(digest):
+              fail(f"build output DIGEST is missing or malformed: {digest!r}")
+
+          token = os.environ.get("IAC_TOKEN", "").strip()
+          if not token:
+              fail("IAC_TOKEN repository secret is not set")
+
+          run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+          if not run_id:
+              fail("GITHUB_RUN_ID is not set")
+          server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+          repository = os.environ.get("GITHUB_REPOSITORY", "tekkifox/oracle-mongo-backup")
+          run_url = f"{server}/{repository}/actions/runs/{run_id}"
+
+
+          def api(method, path, payload=None, raw=False):
+              headers = {
+                  "PRIVATE-TOKEN": token,
+                  "Accept": "*/*" if raw else "application/json",
+              }
+              data = None
+              if payload is not None:
+                  data = json.dumps(payload).encode("utf-8")
+                  headers["Content-Type"] = "application/json"
+              request = urllib.request.Request(
+                  API + path, data=data, headers=headers, method=method
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      body = response.read()
+                      if raw:
+                          return body
+                      return json.loads(body.decode("utf-8"))
+              except urllib.error.HTTPError as exc:
+                  detail = exc.read().decode("utf-8", "replace")[:2000]
+                  raise RuntimeError(
+                      f"GitLab API {method} {path} failed: HTTP {exc.code}: {detail}"
+                  ) from None
+              except urllib.error.URLError as exc:
+                  raise RuntimeError(
+                      f"GitLab API {method} {path} failed: {exc.reason}"
+                  ) from None
+
+
+          def main():
+              encoded_file = urllib.parse.quote(FILE_PATH, safe="")
+              raw = api(
+                  "GET",
+                  f"/repository/files/{encoded_file}/raw?ref=main",
+                  raw=True,
+              )
+              compose = raw.decode("utf-8")
+              lines = compose.splitlines(keepends=True)
+
+              image_ref = re.compile(
+                  r"^\s*(?:-\s*)?image:\s*[\"']?"
+                  + re.escape(IMAGE)
+                  + r"(?=$|[:@\s\"'#])"
+              )
+              pinned_image = re.compile(
+                  r"^(\s*(?:-\s*)?image:\s*[\"']?)"
+                  + re.escape(IMAGE)
+                  + r"(:[A-Za-z0-9][A-Za-z0-9._-]*)?@(sha256:[0-9a-fA-F]+)([\"']?\s*(?:#.*)?)$"
+              )
+
+              candidates = [
+                  index
+                  for index, line in enumerate(lines)
+                  if image_ref.match(line.rstrip("\r\n"))
+              ]
+              if len(candidates) != 1:
+                  fail(
+                      f"expected exactly one {IMAGE} image line in {FILE_PATH}, "
+                      f"found {len(candidates)}"
+                  )
+
+              index = candidates[0]
+              line = lines[index]
+              body = line.rstrip("\r\n")
+              ending = line[len(body):]
+              match = pinned_image.match(body)
+              if not match:
+                  fail(f"malformed digest pin on {IMAGE} line in {FILE_PATH}: {body.strip()}")
+              old_digest = match.group(3)
+              if not DIGEST_RE.fullmatch(old_digest):
+                  fail(
+                      f"malformed digest pin on {IMAGE} line in {FILE_PATH}: {old_digest!r}"
+                  )
+
+              tag = match.group(2) or ":latest"
+              if old_digest == digest:
+                  print(f"Pin is already current at {IMAGE}{tag}@{digest}; no MR needed.")
+                  return
+
+              new_line = f"{match.group(1)}{IMAGE}{tag}@{digest}{match.group(4)}{ending}"
+              new_compose = "".join(lines[:index] + [new_line] + lines[index + 1:])
+
+              hex_digest = digest.split(":", 1)[1]
+              short = hex_digest[:12]
+              short_label = f"sha256:{short}"
+              branch = f"pin/oracle-mongo-backup-{short}-run{run_id}"
+              title = f"ci: pin oracle-mongo-backup to {short_label}"
+              description = (
+                  f"Automated digest pin bump for `{IMAGE}` from GitHub Actions.\n\n"
+                  f"- GitHub run: {run_url}\n"
+                  f"- Digest: `{digest}`\n"
+                  f"- Image: `{IMAGE}:latest@{digest}`\n\n"
+                  "The oracle-mongo-backup deploy workflow waits for this merge "
+                  "request's pipeline to succeed, merges it, and then deploys the "
+                  "single `photos-oracle-mongo-backup` stack."
+              )
+
+              api(
+                  "POST",
+                  "/repository/branches",
+                  {"branch": branch, "ref": "main"},
+              )
+              api(
+                  "POST",
+                  "/repository/commits",
+                  {
+                      "branch": branch,
+                      "commit_message": title,
+                      "actions": [
+                          {
+                              "action": "update",
+                              "file_path": FILE_PATH,
+                              "content": new_compose,
+                          }
+                      ],
+                  },
+              )
+              merge_request = api(
+                  "POST",
+                  "/merge_requests",
+                  {
+                      "source_branch": branch,
+                      "target_branch": "main",
+                      "title": title,
+                      "description": description,
+                      "remove_source_branch": True,
+                  },
+              )
+              iid = merge_request["iid"]
+              mr_url = merge_request.get("web_url", "")
+              print(f"Opened infrastructure-as-code merge request: {mr_url}")
+
+              deadline = time.monotonic() + 15 * 60
+              no_pipeline_deadline = time.monotonic() + 60
+              last_status = None
+              while True:
+                  merge_request = api("GET", f"/merge_requests/{iid}")
+                  mr_url = merge_request.get("web_url") or mr_url
+                  pipeline = merge_request.get("head_pipeline")
+                  if pipeline:
+                      status = pipeline.get("status")
+                      pipeline_url = pipeline.get("web_url", "")
+                      if status == "success":
+                          print(f"MR pipeline succeeded: {pipeline_url}")
+                          break
+                      if status in ("failed", "canceled", "skipped"):
+                          fail(
+                              f"MR pipeline did not pass (status={status}): MR {mr_url}; "
+                              f"pipeline: {pipeline_url}"
+                          )
+                      if status != last_status:
+                          print(
+                              f"Waiting for MR pipeline {pipeline.get('id', '')} "
+                              f"(status={status}): {pipeline_url}"
+                          )
+                          last_status = status
+                  elif time.monotonic() >= no_pipeline_deadline:
+                      print("No MR pipeline appeared after 60s; merging without one.")
+                      break
+
+                  if time.monotonic() >= deadline:
+                      status = pipeline.get("status") if pipeline else "none"
+                      pipeline_url = (
+                          pipeline.get("web_url", "") if pipeline else "(no pipeline)"
+                      )
+                      fail(
+                          f"Timed out after 15 minutes waiting for MR pipeline "
+                          f"(status={status}): MR {mr_url}; pipeline: {pipeline_url}"
+                      )
+                  time.sleep(10)
+
+              merged = api(
+                  "PUT",
+                  f"/merge_requests/{iid}/merge",
+                  {
+                      "merge_when_pipeline_succeeds": False,
+                      "should_remove_source_branch": True,
+                  },
+              )
+              merged_url = merged.get("web_url") or mr_url
+              if merged.get("state") != "merged":
+                  fail(
+                      f"merge request did not merge (state={merged.get('state')!r}): {merged_url}"
+                  )
+              print(f"Merged infrastructure-as-code merge request: {merged_url}")
+              print(f"Pinned {IMAGE}:latest@{digest} on main.")
+
+
+          try:
+              main()
+          except SystemExit:
+              raise
+          except Exception as exc:
+              fail(str(exc))
+          PY
+
       - name: Join the tailnet
         uses: tailscale/github-action@v4
         with:

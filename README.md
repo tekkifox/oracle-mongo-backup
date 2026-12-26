@@ -105,20 +105,39 @@ docker run --rm --env-file .env oracle-mongo-backup:local   # one-off
 
 CI builds `linux/arm64` natively on a GitHub-hosted ARM runner (its only
 consumer, the `photos` host, is ARM) and pushes to GHCR on every push to
-`main`, tagged `:latest` and with the commit SHA.
+`main`, tagged `:latest` and with the commit SHA. The pushed digest is passed
+from the `build` job to the `deploy` job.
 
 ## Deploy
 
 The stack is owned by the fleet's Ansible deploy path, on host `photos` as
-stack `photos-oracle-mongo-backup`. It declares
-`ghcr.io/tekkifox/oracle-mongo-backup:latest`; Ansible pulls and recreates it,
-so the compose file does not pin a commit tag.
+stack `photos-oracle-mongo-backup`. Its compose file in
+`tekkifox/infrastructure-as-code` (GitLab project 89411107) pins the image by
+digest as `ghcr.io/tekkifox/oracle-mongo-backup:latest@sha256:...`; the IaC
+deploy playbook syncs that plain compose file from updated `main` and
+recreates the stack.
 
 On a push to `main`, `.github/workflows/build.yml` builds and pushes the
-image, then a self-hosted runner uses the preinstalled deploy key at
-`$HOME/.ssh/deploy` to ask the fleet deploy seat (configured by the
-`DEPLOY_SEAT_HOST` repository secret) to deploy that stack. It never writes the
-compose file.
+image, then the `deploy` job (gated off pull requests and to `main`, in the
+`production` environment):
+
+1. Validates the digest and, using the `IAC_TOKEN` repository secret (a GitLab
+   token for project 89411107), reads
+   `ansible/files/stacks/photos/photos-oracle-mongo-backup/compose.yaml` from
+   `main` through the GitLab API and updates the single digest on the
+   `ghcr.io/tekkifox/oracle-mongo-backup` image line, keeping the readable
+   `:latest@sha256:...` form. If the pin is already current, no MR is opened.
+   Otherwise it pushes a branch, opens a merge request in
+   `infrastructure-as-code`, waits for the MR pipeline (up to 15 minutes) and
+   merges it. It does not trigger any IaC pipeline or converge; the IaC deploy
+   playbook (updated separately) syncs the stack's plain compose file from
+   updated `main` during deploy.
+2. Joins the tailnet with `TS_AUTHKEY`, installs the deploy-seat key and its
+   pinned host key from `DEPLOY_SEAT_SSH_KEY` and `DEPLOY_SEAT_KNOWN_HOSTS`,
+   and asks the deploy seat over the deploy-hop forced command to run
+   `deploy photos photos-oracle-mongo-backup`. This single-stack deploy runs
+   once the pin step succeeds, whether or not the pin changed; the seat
+   validates the host and stack and prints the image id afterwards.
 
 The SHA tag is still published so a bad release can be rolled back by pinning
 the stack to `ghcr.io/tekkifox/oracle-mongo-backup:<sha>`.
