@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "@aws-sdk/client-s3": "3.1197.0",
-    "bson": "7.4.0",
+    "bson": "8.0.0",
     "mongodb": "8.0.0"
   }
 }
